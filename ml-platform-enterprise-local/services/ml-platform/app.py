@@ -4,14 +4,15 @@ from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 import redis 
 import asyncpg
-import motor.motor_asyncio
 from datetime import datetime, timedelta
 import os
+from pathlib import Path
 import json
 import jwt
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier
 import joblib
+from functools import lru_cache
 import io
 from minio import Minio
 from prometheus_client import Counter, Histogram, generate_latest
@@ -37,7 +38,6 @@ app.add_middleware(
 # Configuration
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://mluser:mlpass123@localhost:5432/mlplatform")
 REDIS_URL = os.getenv("REDIS_URL", "redis://:redispass123@localhost:6379")
-MONGODB_URL = os.getenv("MONGODB_URL", "mongodb://admin:mongopass123@localhost:27017/mlplatform")
 MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "localhost:9000")
 MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
 MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "minioadmin123")
@@ -51,8 +51,6 @@ prediction_counter = Counter('ml_platform_predictions_total', 'Total predictions
 
 # Initialize connections
 redis_client = redis.from_url(REDIS_URL, decode_responses=True)
-mongo_client = motor.motor_asyncio.AsyncIOMotorClient(MONGODB_URL)
-mongo_db = mongo_client.mlplatform
 
 # MinIO client
 minio_client = Minio(
@@ -124,6 +122,7 @@ async def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
+    await conn.execute(Path(__file__).with_name("storage.sql").read_text(encoding="utf-8"))
     await conn.close()
 
 @app.on_event("startup")
@@ -169,7 +168,6 @@ async def health_check():
         "api": "up",
         "postgres": "unknown",
         "redis": "unknown",
-        "mongodb": "unknown",
         "minio": "unknown"
     }
     
@@ -187,13 +185,6 @@ async def health_check():
         services["redis"] = "up"
     except:
         services["redis"] = "down"
-    
-    # Check MongoDB
-    try:
-        await mongo_db.command("ping")
-        services["mongodb"] = "up"
-    except:
-        services["mongodb"] = "down"
     
     # Check MinIO
     try:
@@ -222,7 +213,7 @@ async def register(user: UserCreate):
             hashed_password = f"hashed_{user.password}"
             
             result = await conn.fetchrow(
-                "INSERT INTO users (username, email, password) VALUES (\$1, \$2, \$3) RETURNING id",
+                "INSERT INTO users (username, email, password) VALUES ($1, $2, $3) RETURNING id",
                 user.username, user.email, hashed_password
             )
             
@@ -242,7 +233,7 @@ async def login(user: UserLogin):
     
     async with app.state.db_pool.acquire() as conn:
         result = await conn.fetchrow(
-            "SELECT id, password FROM users WHERE username = \$1",
+            "SELECT id, password FROM users WHERE username = $1",
             user.username
         )
         
@@ -263,7 +254,7 @@ async def train_model(request: ModelTrainRequest, user_id: int = Depends(get_cur
     
     async with app.state.db_pool.acquire() as conn:
         result = await conn.fetchrow(
-            "INSERT INTO models (name, model_type, user_id) VALUES (\$1, \$2, \$3) RETURNING id",
+            "INSERT INTO models (name, model_type, user_id) VALUES ($1, $2, $3) RETURNING id",
             request.name, request.model_type, user_id
         )
         
@@ -299,7 +290,7 @@ async def train_model(request: ModelTrainRequest, user_id: int = Depends(get_cur
             
             # Update model status and accuracy
             await conn.execute(
-                "UPDATE models SET status = 'completed', accuracy = \$1 WHERE id = \$2",
+                "UPDATE models SET status = 'completed', accuracy = $1 WHERE id = $2",
                 accuracy, model_id
             )
             
@@ -317,14 +308,11 @@ async def train_model(request: ModelTrainRequest, user_id: int = Depends(get_cur
                 json.dumps(model_info)
             )
             
-            # Store training metadata in MongoDB
-            await mongo_db.training_logs.insert_one({
-                "model_id": model_id,
-                "user_id": user_id,
-                "parameters": request.parameters,
-                "accuracy": accuracy,
-                "timestamp": datetime.utcnow()
-            })
+            # Persist training metadata in PostgreSQL
+            await conn.execute(
+                "INSERT INTO training_logs (model_id,user_id,parameters,accuracy,dataset_id) VALUES ($1,$2,$3,$4,$5)",
+                model_id, user_id, json.dumps(request.parameters), float(accuracy), request.dataset_id
+            )
         
         return {"model_id": model_id, "status": "training_started"}
 
@@ -339,7 +327,7 @@ async def get_model(model_id: int, user_id: int = Depends(get_current_user)):
     
     async with app.state.db_pool.acquire() as conn:
         result = await conn.fetchrow(
-            "SELECT * FROM models WHERE id = \$1 AND user_id = \$2",
+            "SELECT * FROM models WHERE id = $1 AND user_id = $2",
             model_id, user_id
         )
         
@@ -347,6 +335,16 @@ async def get_model(model_id: int, user_id: int = Depends(get_current_user)):
             raise HTTPException(status_code=404, detail="Model not found")
         
         return dict(result)
+
+@lru_cache(maxsize=16)
+def load_model(model_id: int):
+    logger.info("Loading model %s from object storage", model_id)
+    response = minio_client.get_object("models", f"model_{model_id}.pkl")
+    try:
+        return joblib.load(io.BytesIO(response.read()))
+    finally:
+        response.close()
+        response.release_conn()
 
 @app.post("/api/v1/models/{model_id}/predict")
 async def predict(model_id: int, request: PredictionRequest, user_id: int = Depends(get_current_user)):
@@ -361,8 +359,7 @@ async def predict(model_id: int, request: PredictionRequest, user_id: int = Depe
     
     # Load model from MinIO
     try:
-        response = minio_client.get_object("models", f"model_{model_id}.pkl")
-        model = joblib.load(io.BytesIO(response.read()))
+        model = load_model(model_id)
         
         # Make predictions
         predictions = model.predict(request.data)
@@ -376,20 +373,10 @@ async def predict(model_id: int, request: PredictionRequest, user_id: int = Depe
         # Cache prediction
         redis_client.setex(cache_key, 300, json.dumps(result))
         
-        # Store prediction in MongoDB
-        await mongo_db.predictions.insert_one({
-            "model_id": model_id,
-            "user_id": user_id,
-            "input": request.data,
-            "predictions": predictions.tolist(),
-            "probabilities": prediction_proba,
-            "timestamp": datetime.utcnow()
-        })
-        
         # Store in PostgreSQL
         async with app.state.db_pool.acquire() as conn:
             await conn.execute(
-                "INSERT INTO predictions (model_id, user_id, input_data, prediction) VALUES (\$1, \$2, \$3, \$4)",
+                "INSERT INTO predictions (model_id, user_id, input_data, prediction) VALUES ($1, $2, $3, $4)",
                 model_id, user_id, json.dumps(request.data), json.dumps(result)
             )
         
@@ -404,7 +391,7 @@ async def list_models(user_id: int = Depends(get_current_user)):
     
     async with app.state.db_pool.acquire() as conn:
         results = await conn.fetch(
-            "SELECT * FROM models WHERE user_id = \$1 ORDER BY created_at DESC",
+            "SELECT * FROM models WHERE user_id = $1 ORDER BY created_at DESC",
             user_id
         )
         
@@ -413,51 +400,25 @@ async def list_models(user_id: int = Depends(get_current_user)):
 @app.post("/api/v1/features/store")
 async def store_features(request: FeatureStoreRequest, user_id: int = Depends(get_current_user)):
     request_count.labels(method="POST", endpoint="/api/v1/features/store").inc()
-    
-    # Store in Redis for fast access
-    redis_key = f"features:{request.feature_set}:{user_id}"
-    redis_client.hset(redis_key, mapping=request.features)
-    redis_client.expire(redis_key, 86400)  # 24 hours
-    
-    # Store in MongoDB for persistence
-    await mongo_db.features.insert_one({
-        "feature_set": request.feature_set,
-        "user_id": user_id,
-        "features": request.features,
-        "timestamp": datetime.utcnow()
-    })
-    
+    payload = json.dumps(request.features)
+    async with app.state.db_pool.acquire() as conn:
+        await conn.execute("INSERT INTO feature_sets (user_id,feature_set,features) VALUES ($1,$2,$3)", user_id, request.feature_set, payload)
+    redis_client.setex(f"features:v2:{user_id}:{request.feature_set}", 86400, payload)
     return {"status": "stored", "feature_set": request.feature_set}
 
 @app.get("/api/v1/features/{feature_set}")
 async def get_features(feature_set: str, user_id: int = Depends(get_current_user)):
     request_count.labels(method="GET", endpoint="/api/v1/features/{feature_set}").inc()
-    
-    # Check Redis first
-    redis_key = f"features:{feature_set}:{user_id}"
-    features = redis_client.hgetall(redis_key)
-    
-    if features:
-        return {"feature_set": feature_set, "features": features, "source": "cache"}
-    
-    # Check MongoDB
-    result = await mongo_db.features.find_one({
-        "feature_set": feature_set,
-        "user_id": user_id
-    })
-    
-    if result:
-        # Restore to Redis
-        redis_client.hset(redis_key, mapping=result["features"])
-        redis_client.expire(redis_key, 86400)
-        
-        return {
-            "feature_set": feature_set,
-            "features": result["features"],
-            "source": "database"
-        }
-    
-    raise HTTPException(status_code=404, detail="Feature set not found")
+    key = f"features:v2:{user_id}:{feature_set}"
+    cached = redis_client.get(key)
+    if cached is not None:
+        return {"feature_set": feature_set, "features": json.loads(cached), "source": "cache"}
+    async with app.state.db_pool.acquire() as conn:
+        payload = await conn.fetchval("SELECT features FROM feature_sets WHERE user_id=$1 AND feature_set=$2 ORDER BY id DESC LIMIT 1", user_id, feature_set)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="Feature set not found")
+    redis_client.setex(key, 86400, payload)
+    return {"feature_set": feature_set, "features": json.loads(payload), "source": "database"}
 
 @app.get("/")
 async def root():
