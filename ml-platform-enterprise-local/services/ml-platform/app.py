@@ -222,7 +222,7 @@ async def register(user: UserCreate):
             hashed_password = f"hashed_{user.password}"
             
             result = await conn.fetchrow(
-                "INSERT INTO users (username, email, password) VALUES (\$1, \$2, \$3) RETURNING id",
+                "INSERT INTO users (username, email, password) VALUES ($1, $2, $3) RETURNING id",
                 user.username, user.email, hashed_password
             )
             
@@ -242,7 +242,7 @@ async def login(user: UserLogin):
     
     async with app.state.db_pool.acquire() as conn:
         result = await conn.fetchrow(
-            "SELECT id, password FROM users WHERE username = \$1",
+            "SELECT id, password FROM users WHERE username = $1",
             user.username
         )
         
@@ -263,7 +263,7 @@ async def train_model(request: ModelTrainRequest, user_id: int = Depends(get_cur
     
     async with app.state.db_pool.acquire() as conn:
         result = await conn.fetchrow(
-            "INSERT INTO models (name, model_type, user_id) VALUES (\$1, \$2, \$3) RETURNING id",
+            "INSERT INTO models (name, model_type, user_id) VALUES ($1, $2, $3) RETURNING id",
             request.name, request.model_type, user_id
         )
         
@@ -299,7 +299,7 @@ async def train_model(request: ModelTrainRequest, user_id: int = Depends(get_cur
             
             # Update model status and accuracy
             await conn.execute(
-                "UPDATE models SET status = 'completed', accuracy = \$1 WHERE id = \$2",
+                "UPDATE models SET status = 'completed', accuracy = $1 WHERE id = $2",
                 accuracy, model_id
             )
             
@@ -339,7 +339,7 @@ async def get_model(model_id: int, user_id: int = Depends(get_current_user)):
     
     async with app.state.db_pool.acquire() as conn:
         result = await conn.fetchrow(
-            "SELECT * FROM models WHERE id = \$1 AND user_id = \$2",
+            "SELECT * FROM models WHERE id = $1 AND user_id = $2",
             model_id, user_id
         )
         
@@ -389,7 +389,7 @@ async def predict(model_id: int, request: PredictionRequest, user_id: int = Depe
         # Store in PostgreSQL
         async with app.state.db_pool.acquire() as conn:
             await conn.execute(
-                "INSERT INTO predictions (model_id, user_id, input_data, prediction) VALUES (\$1, \$2, \$3, \$4)",
+                "INSERT INTO predictions (model_id, user_id, input_data, prediction) VALUES ($1, $2, $3, $4)",
                 model_id, user_id, json.dumps(request.data), json.dumps(result)
             )
         
@@ -404,7 +404,7 @@ async def list_models(user_id: int = Depends(get_current_user)):
     
     async with app.state.db_pool.acquire() as conn:
         results = await conn.fetch(
-            "SELECT * FROM models WHERE user_id = \$1 ORDER BY created_at DESC",
+            "SELECT * FROM models WHERE user_id = $1 ORDER BY created_at DESC",
             user_id
         )
         
