@@ -12,6 +12,7 @@ import jwt
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier
 import joblib
+from functools import lru_cache
 import io
 from minio import Minio
 from prometheus_client import Counter, Histogram, generate_latest
@@ -348,6 +349,16 @@ async def get_model(model_id: int, user_id: int = Depends(get_current_user)):
         
         return dict(result)
 
+@lru_cache(maxsize=16)
+def load_model(model_id: int):
+    logger.info("Loading model %s from object storage", model_id)
+    response = minio_client.get_object("models", f"model_{model_id}.pkl")
+    try:
+        return joblib.load(io.BytesIO(response.read()))
+    finally:
+        response.close()
+        response.release_conn()
+
 @app.post("/api/v1/models/{model_id}/predict")
 async def predict(model_id: int, request: PredictionRequest, user_id: int = Depends(get_current_user)):
     request_count.labels(method="POST", endpoint="/api/v1/models/{model_id}/predict").inc()
@@ -361,8 +372,7 @@ async def predict(model_id: int, request: PredictionRequest, user_id: int = Depe
     
     # Load model from MinIO
     try:
-        response = minio_client.get_object("models", f"model_{model_id}.pkl")
-        model = joblib.load(io.BytesIO(response.read()))
+        model = load_model(model_id)
         
         # Make predictions
         predictions = model.predict(request.data)
