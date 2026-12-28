@@ -1,0 +1,3 @@
+CREATE TABLE IF NOT EXISTS training_logs (model_id INTEGER PRIMARY KEY REFERENCES models(id), user_id INTEGER NOT NULL REFERENCES users(id), parameters JSONB NOT NULL, accuracy DOUBLE PRECISION, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, dataset_id TEXT);
+CREATE TABLE IF NOT EXISTS feature_sets (id BIGSERIAL PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), feature_set TEXT NOT NULL, features JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE INDEX IF NOT EXISTS idx_feature_sets_lookup ON feature_sets (user_id, feature_set, id DESC);

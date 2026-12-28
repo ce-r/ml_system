@@ -9,7 +9,6 @@ services:
     environment:
       DATABASE_URL: postgresql://mluser:${PG_PASSWORD}@postgres:5432/mlplatform
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
-      MONGODB_URL: mongodb://admin:${MONGO_PASSWORD}@mongo:27017/mlplatform?authSource=admin
       MINIO_ENDPOINT: minio:9000
       MINIO_ACCESS_KEY: mlplatform
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
@@ -18,8 +17,6 @@ services:
       postgres:
         condition: service_healthy
       redis:
-        condition: service_healthy
-      mongo:
         condition: service_healthy
       minio:
         condition: service_started
@@ -49,19 +46,6 @@ services:
       timeout: 3s
       retries: 20
 
-  mongo:
-    image: mongo:6
-    environment:
-      MONGO_INITDB_ROOT_USERNAME: admin
-      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD}
-    volumes:
-      - mongo_data:/data/db
-    healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-
   minio:
     image: ml-system-minio:2025-10-15
     build: ./infrastructure/minio
@@ -75,6 +59,5 @@ services:
 
 volumes:
   postgres_data:
-  mongo_data:
   minio_data:
 
