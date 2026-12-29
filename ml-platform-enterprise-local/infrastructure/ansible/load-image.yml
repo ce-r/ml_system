@@ -1,0 +1,9 @@
+---
+- name: Tag image with its content-derived version
+  ansible.builtin.command:
+    argv: [docker, tag, "{{ item.source }}", "{{ item.tag }}"]
+  changed_when: false
+
+- name: Load tagged image from the local Docker daemon
+  ansible.builtin.command:
+    argv: [minikube, --profile, "{{ minikube_profile }}", image, load, --daemon, --overwrite=false, "{{ item.tag }}"]

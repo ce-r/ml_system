@@ -1,9 +1,16 @@
-# ML System — compact local MLOps platform
+# ML System — MLOps platform
 
-A minimal local environment for experimenting with model training, inference,
-metadata, feature storage, caching and monitoring. The original enterprise
-infrastructure experiments are available in Git history; the root Compose file
-is the only supported deployment workflow.
+A compact ML platform for experimenting with model training, inference,
+metadata, feature storage, caching and monitoring. Two deployment paths share
+the same hardened API, models, schema and Dockerfiles:
+
+- **Docker Compose** for rapid local development.
+- **Terraform + Ansible + Kubernetes (Minikube)** for infrastructure-as-code
+  provisioning, deployment orchestration and Kubernetes operation.
+
+Minikube is a separate local environment; see the
+[integrated infrastructure guide](ml-platform-enterprise-local/infrastructure/README.md).
+The original Compose data and credentials are not changed by Kubernetes.
 
 ## Architecture
 
@@ -17,7 +24,7 @@ is the only supported deployment workflow.
 The API binds to `127.0.0.1:8008`; the databases and object store are internal
 to Compose. PostgreSQL and MinIO use persistent named volumes.
 Models are cached in-process (up to 16 objects per API worker), with a separate
-user-scoped Redis result cache. PostgreSQL enforces ownership checks before
+user-scoped Redis result cache. The API queries PostgreSQL to enforce ownership checks before
 model metadata or prediction cache access.
 
 ## Start on Windows (PowerShell 5.1)
@@ -50,7 +57,20 @@ accounts retain their original password after the in-place upgrade.
 Sign in again after upgrading because old JWTs do not have the new issuer
 and audience claims.
 
-## Test
+## Deploy on Kubernetes (Minikube)
+
+Run this from WSL with the documented prerequisites and an existing running
+Minikube profile:
+
+```bash
+ansible-playbook -i ml-platform-enterprise-local/infrastructure/ansible/inventory.yml ml-platform-enterprise-local/infrastructure/ansible/playbook.yml -e run_smoke_tests=true
+```
+
+Terraform manages namespace and persistent claims, Ansible coordinates the
+workflow, and Kubernetes runs the application. Prometheus and Grafana are
+optional. [Full setup and verification](ml-platform-enterprise-local/infrastructure/README.md).
+
+## Test (Compose)
 
 ```powershell
 docker compose exec -T api python -m unittest discover -s tests -p 'test_*.py' -v
@@ -64,7 +84,8 @@ The smoke test creates uniquely named synthetic users, a model and feature sets
 in the current database. It tests login, token validation, model ownership
 before cache access, repeated predictions, feature isolation, PostgreSQL
 fallback and password storage. GitHub Actions runs the same checks in an
-isolated disposable Compose project.
+isolated disposable Compose project. A separate Minikube CI job exercises the
+integrated Terraform/Ansible/Kubernetes path.
 
 ```powershell
 docker compose stop
@@ -103,8 +124,8 @@ version. Ownership checks add database work and should be rebenchmarked.
 
 ## Scope and limitations
 
-This is a **local development template**, not an internet-facing production
-service. Training still uses randomly generated 10-feature data and reports
+This is a **local development and infrastructure-as-code template**, not an
+internet-facing production service. Training still uses randomly generated 10-feature data and reports
 training accuracy, not independent validation. The API accepts classification
 training only. Model artifacts must come from this trusted deployment:
 joblib/pickle artifacts must never be loaded from untrusted sources.

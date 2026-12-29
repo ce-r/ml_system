@@ -1,0 +1,216 @@
+---
+- name: Provision and deploy the ML platform on Minikube
+  hosts: localhost
+  gather_facts: false
+  vars:
+    repo_root: "{{ playbook_dir | dirname | dirname | dirname }}"
+    terraform_dir: "{{ playbook_dir }}/../terraform/compact"
+    manifests: "{{ playbook_dir }}/../kubernetes"
+    minikube_profile: minikube
+    ml_namespace: ml-system-refactor
+    kubeconfig_path: "{{ lookup('env', 'HOME') }}/.kube/config"
+    enable_monitoring: false
+    run_smoke_tests: false
+    kube: [kubectl, --context, "{{ minikube_profile }}", --namespace, "{{ ml_namespace }}"]
+    tf: [terraform, "-chdir={{ terraform_dir }}"]
+  environment:
+    KUBECONFIG: "{{ kubeconfig_path }}"
+    TF_IN_AUTOMATION: "true"
+
+  tasks:
+    - name: Require an explicit Minikube profile and isolated namespace
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - minikube_profile is match('^[a-zA-Z0-9][a-zA-Z0-9-]*$')
+          - ml_namespace is match('^ml-system-[a-z0-9][a-z0-9-]*[a-z0-9]$')
+          - ml_namespace | length <= 63
+        fail_msg: Use a running Minikube profile and a new ml-system-* namespace.
+
+    - name: Verify local toolchain and selected cluster
+      ansible.builtin.command:
+        argv: "{{ item }}"
+      changed_when: false
+      loop:
+        - [docker, version]
+        - [terraform, version]
+        - [minikube, --profile, "{{ minikube_profile }}", status]
+        - "{{ kube + ['get', '--raw=/readyz'] }}"
+
+    - name: Check whether the namespace already exists
+      ansible.builtin.command:
+        argv: "{{ kube + ['get', 'namespace', ml_namespace, '--ignore-not-found', '-o', 'name'] }}"
+      register: namespace_before
+      changed_when: false
+
+    - name: Check for existing credentials
+      ansible.builtin.command:
+        argv: "{{ kube + ['get', 'secret', 'ml-platform-credentials', '--ignore-not-found', '-o', 'name'] }}"
+      register: existing_secret
+      changed_when: false
+      when: namespace_before.stdout | length > 0
+
+    - name: Check for existing claims if the credential secret is missing
+      ansible.builtin.command:
+        argv: "{{ kube + ['get', 'pvc', 'postgres-data', 'minio-data', '--ignore-not-found', '-o', 'name'] }}"
+      register: existing_claims
+      changed_when: false
+      when:
+        - namespace_before.stdout | length > 0
+        - existing_secret.stdout | default('') | length == 0
+
+    - name: Do not regenerate credentials for an existing data deployment
+      ansible.builtin.assert:
+        that: existing_claims.stdout | default('') | length == 0
+        fail_msg: Existing claims have no credential secret. Recover the original secret before deploying.
+
+    - name: Initialize the separate Terraform module
+      ansible.builtin.command:
+        argv: "{{ tf + ['init', '-input=false'] }}"
+      changed_when: false
+
+    - name: Select a Terraform workspace for this profile and namespace
+      ansible.builtin.command:
+        argv: "{{ tf + ['workspace', 'select', '-or-create', minikube_profile + '-' + ml_namespace] }}"
+      changed_when: false
+
+    - name: Create a temporary Terraform plan file
+      ansible.builtin.tempfile:
+        state: file
+        suffix: .tfplan
+      register: plan_file
+
+    - name: Apply the Terraform foundation without destroying old local infrastructure
+      block:
+        - name: Plan namespace and persistent claims
+          ansible.builtin.command:
+            argv: "{{ tf + ['plan', '-input=false', '-detailed-exitcode', '-out=' + plan_file.path, '-var=context=' + minikube_profile, '-var=namespace=' + ml_namespace, '-var=kubeconfig=' + kubeconfig_path] }}"
+          register: tf_plan
+          changed_when: tf_plan.rc == 2
+          failed_when: tf_plan.rc not in [0, 2]
+
+        - name: Display Terraform change summary
+          ansible.builtin.debug:
+            var: tf_plan.stdout_lines
+
+        - name: Apply only the saved plan
+          ansible.builtin.command:
+            argv: "{{ tf + ['apply', '-input=false', plan_file.path] }}"
+          when: tf_plan.rc == 2
+      always:
+        - name: Remove the temporary plan file
+          ansible.builtin.file:
+            path: "{{ plan_file.path }}"
+            state: absent
+
+    - name: Generate credentials for a new deployment only
+      when: existing_secret.stdout | default('') | length == 0
+      block:
+        - name: Generate independent hexadecimal secret values
+          ansible.builtin.set_fact:
+            new_credentials:
+              PG_PASSWORD: "{{ lookup('ansible.builtin.password', '/dev/null', length=64, chars=['hexdigits']) }}"
+              REDIS_PASSWORD: "{{ lookup('ansible.builtin.password', '/dev/null', length=64, chars=['hexdigits']) }}"
+              MINIO_SECRET_KEY: "{{ lookup('ansible.builtin.password', '/dev/null', length=64, chars=['hexdigits']) }}"
+              JWT_SECRET: "{{ lookup('ansible.builtin.password', '/dev/null', length=64, chars=['hexdigits']) }}"
+              GRAFANA_ADMIN_PASSWORD: "{{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['hexdigits']) }}"
+          no_log: true
+
+        - name: Create the Kubernetes Secret from stdin without storing it in Terraform or Git
+          ansible.builtin.command:
+            argv: "{{ kube + ['create', '-f', '-'] }}"
+            stdin: "{{ {'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': 'ml-platform-credentials'}, 'type': 'Opaque', 'stringData': new_credentials} | to_json }}"
+          no_log: true
+
+    - name: Build the same application and MinIO Dockerfiles used by Compose
+      ansible.builtin.command:
+        argv: [docker, build, --tag, "{{ item.tag }}", "{{ item.context }}"]
+      loop:
+        - tag: ml-system-api:k8s-build
+          context: "{{ repo_root }}/ml-platform-enterprise-local/services/ml-platform"
+        - tag: ml-system-minio:k8s-build
+          context: "{{ repo_root }}/infrastructure/minio"
+
+    - name: Inspect built images
+      ansible.builtin.command:
+        argv: [docker, image, inspect, ml-system-api:k8s-build, ml-system-minio:k8s-build]
+      register: image_info
+      changed_when: false
+
+    - name: Assign content-based image tags
+      ansible.builtin.set_fact:
+        api_image: "ml-system-api:{{ (image_info.stdout | from_json)[0].Id.split(':')[1][:16] }}"
+        minio_image: "ml-system-minio:{{ (image_info.stdout | from_json)[1].Id.split(':')[1][:16] }}"
+
+    - name: Tag and load the images into Minikube without a separate registry
+      ansible.builtin.include_tasks: load-image.yml
+      loop:
+        - source: ml-system-api:k8s-build
+          tag: "{{ api_image }}"
+        - source: ml-system-minio:k8s-build
+          tag: "{{ minio_image }}"
+
+    - name: Apply PostgreSQL and Redis manifests
+      ansible.builtin.command:
+        argv: "{{ kube + ['apply', '-f', manifests + '/' + item] }}"
+      register: applied
+      changed_when: "'created' in applied.stdout or 'configured' in applied.stdout"
+      loop: [postgres.yml, redis-k8s.yml]
+
+    - name: Apply MinIO with the locally built image
+      ansible.builtin.command:
+        argv: "{{ kube + ['apply', '-f', '-'] }}"
+        stdin: "{{ lookup('ansible.builtin.template', manifests + '/minio.yml.j2') }}"
+      register: applied
+      changed_when: "'created' in applied.stdout or 'configured' in applied.stdout"
+
+    - name: Wait for stateful dependencies and cache
+      ansible.builtin.command:
+        argv: "{{ kube + ['rollout', 'status', item, '--timeout=300s'] }}"
+      changed_when: false
+      loop: [statefulset/postgres, deployment/redis, deployment/minio]
+
+    - name: Deploy the hardened API
+      ansible.builtin.command:
+        argv: "{{ kube + ['apply', '-f', '-'] }}"
+        stdin: "{{ lookup('ansible.builtin.template', manifests + '/ml-platform-deployment.yml.j2') }}"
+      register: applied
+      changed_when: "'created' in applied.stdout or 'configured' in applied.stdout"
+
+    - name: Wait for API readiness
+      ansible.builtin.command:
+        argv: "{{ kube + ['rollout', 'status', 'deployment/ml-platform-api', '--timeout=300s'] }}"
+      changed_when: false
+
+    - name: Run security and integration tests in the Kubernetes API pod
+      ansible.builtin.command:
+        argv: "{{ kube + ['exec', 'deployment/ml-platform-api', '--'] + item }}"
+      loop:
+        - [python, -m, unittest, discover, -s, tests, -p, "test_*.py", -v]
+        - [python, tests/smoke_test.py]
+      changed_when: false
+      when: run_smoke_tests | bool
+
+    - name: Apply optional Prometheus and Grafana observability
+      ansible.builtin.command:
+        argv: "{{ kube + ['apply', '-f', manifests + '/monitoring.yml'] }}"
+      register: applied
+      changed_when: "'created' in applied.stdout or 'configured' in applied.stdout"
+      when: enable_monitoring | bool
+
+    - name: Wait for optional monitoring workloads
+      ansible.builtin.command:
+        argv: "{{ kube + ['rollout', 'status', item, '--timeout=300s'] }}"
+      loop: [deployment/prometheus, deployment/grafana]
+      changed_when: false
+      when: enable_monitoring | bool
+
+    - name: Report deployed resources
+      ansible.builtin.command:
+        argv: "{{ kube + ['get', 'pods,services,pvc'] }}"
+      register: resources
+      changed_when: false
+
+    - name: Show deployment status
+      ansible.builtin.debug:
+        var: resources.stdout_lines

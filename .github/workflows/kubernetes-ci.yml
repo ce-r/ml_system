@@ -1,0 +1,75 @@
+name: Minikube integration CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  minikube:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      MINIKUBE_VERSION: v1.37.0
+      KUBERNETES_VERSION: v1.34.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+          terraform_wrapper: false
+      - name: Install Ansible and Kubernetes tools
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ansible"
+          "$RUNNER_TEMP/ansible/bin/pip" install ansible-core==2.19.4
+          echo "$RUNNER_TEMP/ansible/bin" >> "$GITHUB_PATH"
+          cd "$RUNNER_TEMP"
+          curl -fsSLo minikube "https://storage.googleapis.com/minikube/releases/${MINIKUBE_VERSION}/minikube-linux-amd64"
+          curl -fsSLo minikube.sha256 "https://storage.googleapis.com/minikube/releases/${MINIKUBE_VERSION}/minikube-linux-amd64.sha256"
+          printf '%s  minikube\n' "$(cat minikube.sha256)" | sha256sum -c -
+          curl -fsSLo kubectl "https://dl.k8s.io/release/${KUBERNETES_VERSION}/bin/linux/amd64/kubectl"
+          curl -fsSLo kubectl.sha256 "https://dl.k8s.io/release/${KUBERNETES_VERSION}/bin/linux/amd64/kubectl.sha256"
+          printf '%s  kubectl\n' "$(cat kubectl.sha256)" | sha256sum -c -
+          sudo install minikube kubectl /usr/local/bin/
+      - name: Validate Terraform and Ansible
+        working-directory: ml-platform-enterprise-local/infrastructure
+        run: |
+          terraform -chdir=terraform/compact fmt -check
+          terraform -chdir=terraform/compact init -backend=false -input=false
+          terraform -chdir=terraform/compact validate
+          ansible-playbook -i ansible/inventory.yml ansible/playbook.yml --syntax-check
+      - name: Start disposable Minikube cluster
+        run: minikube start --driver=docker --kubernetes-version="$KUBERNETES_VERSION" --cpus=2 --memory=4096
+      - name: Provision and deploy, then test the full platform on Kubernetes
+        working-directory: ml-platform-enterprise-local/infrastructure
+        run: ansible-playbook -i ansible/inventory.yml ansible/playbook.yml -e run_smoke_tests=true -e enable_monitoring=true
+      - name: Check monitoring configuration and target health
+        run: |
+          kubectl --context minikube -n ml-system-refactor exec deployment/prometheus -- promtool check config /etc/prometheus/prometheus.yml
+          kubectl --context minikube -n ml-system-refactor exec -i deployment/ml-platform-api -- python - <<'PYTHON'
+          import json
+          import time
+          from urllib.request import urlopen
+          url = "http://prometheus:9090/api/v1/query?query=up%7Bjob%3D%22ml-platform%22%7D"
+          for _ in range(20):
+              try:
+                  with urlopen(url, timeout=5) as response:
+                      samples = json.load(response)["data"]["result"]
+                  if any(sample["value"][1] == "1" for sample in samples):
+                      print("PASS: Prometheus scrapes the API")
+                      break
+              except OSError:
+                  pass
+              time.sleep(5)
+          else:
+              raise SystemExit("Prometheus API target did not become healthy")
+          PYTHON
+      - name: Diagnostics if deployment fails
+        if: failure()
+        run: |
+          kubectl --context minikube -n ml-system-refactor get pods,services,pvc || true
+          kubectl --context minikube -n ml-system-refactor get events --sort-by=.metadata.creationTimestamp | tail -50 || true
+          kubectl --context minikube -n ml-system-refactor logs deployment/ml-platform-api --tail=100 || true
+      - name: Remove disposable CI cluster
+        if: always()
+        run: minikube delete --profile minikube
