@@ -1,5 +1,7 @@
 # ML System — Compact Platform Refactoring
 
+> Historical milestone report (December 28, 2026). For the current deployment and security behavior, see [README.md](README.md). The figures below predate security hardening.
+
 **Branch:** `refactor/compact-platform`  
 **Milestone:** Local platform consolidation and inference optimization  
 **Validation date:** December 28, 2026

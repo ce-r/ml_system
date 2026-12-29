@@ -1,4 +1,3 @@
-
 __pycache__/
 *.pyc
 *.log
@@ -6,3 +5,8 @@ __pycache__/
 .venv/
 .terraform/
 *.tfstate*
+.env.*
+.pytest_cache/
+.coverage
+*.dump
+*.tfplan

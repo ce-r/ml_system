@@ -1,0 +1,38 @@
+name: Compact platform CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate isolated test credentials
+        run: |
+          umask 077
+          for key in PG_PASSWORD REDIS_PASSWORD MINIO_SECRET_KEY JWT_SECRET; do
+            printf '%s=%s\n' "$key" "$(openssl rand -hex 32)"
+          done > .env
+      - name: Validate and build services
+        run: |
+          docker compose config --quiet
+          docker compose up -d --build --wait --wait-timeout 180
+      - name: Run security unit tests
+        run: docker compose exec -T api python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Verify migration from legacy password storage
+        run: |
+          docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U mluser -d mlplatform -c "INSERT INTO users (username,email,password) VALUES ('ci_legacy_fixture','ci_legacy@example.invalid','hashed_ci-test-password-not-a-secret')"
+          docker compose restart api
+          docker compose up -d --no-deps --wait --wait-timeout 180 api
+      - name: Run integration smoke test
+        run: docker compose exec -T -e TEST_LEGACY_LOGIN=1 api python tests/smoke_test.py
+      - name: Diagnose failures
+        if: failure()
+        run: docker compose logs --tail=100
+      - name: Clean up isolated CI project
+        if: always()
+        run: docker compose down -v --remove-orphans
